@@ -49,6 +49,8 @@ void togsim_dma(EmitCtx* ctx, int32_t dir, int32_t arg_id,
 // Emit a fixed-size tile compute. Cost comes from the tile_id->cycle table (sec 6),
 // not from `dims`. `compute_type` (0 vector / 1 matmul / 2 preload) routes the op to
 // the VPU or the systolic array.
+// Optional dims contains physical SRAM bytes per write_buf (0 for virtual SA
+// weights). It supplies sizes for compute-only buffers without changing DMA.
 void togsim_compute(EmitCtx* ctx, uint64_t tile_id, int32_t compute_type,
                     int32_t ndim, const int64_t* dims,
                     const int64_t* read_bufs, int32_t n_read,

@@ -6,11 +6,32 @@
 #include <set>
 #include <utility>
 #include <vector>
+#include <cstdlib>
+#include <string>
+#include <stdexcept>
 
 #include "Tile.h"
 #include "Instruction.h"
 
 namespace {
+
+size_t sram_bytes(const togsim::TraceRec& t) {
+  static const char* value = std::getenv("TOGSIM_WEIGHT_SRAM_BITS");
+  static const size_t weight_bits = value ? std::stoul(value) : 0;
+
+  size_t bits = static_cast<size_t>(t.elem_bits);
+  if (value && t.dir == 0 && t.arg_id == 1) {
+    bits = weight_bits;
+    if (bits < 8 || bits % 8 || bits < static_cast<size_t>(t.elem_bits)) {
+      throw std::invalid_argument(
+          "Weight SRAM bits must be byte-aligned and >= storage bits");
+    }
+  }
+
+  size_t numel = 1;
+  for (auto dim : t.dims) numel *= static_cast<size_t>(dim);
+  return numel * (bits / 8);
+}
 
 // `uniq` is a per-DMA-record Core tag key, so every reduction iteration of one
 // static dma gets a distinct key (multi-tile-K, conv); its memory_barrier reuses
@@ -19,19 +40,36 @@ namespace {
 // FIXME: `uniq` is reconstructed here from record order. build_skeleton should
 // instead thread dma_fine_grained's per-iteration tag alloc through as an SSA
 // handle on togsim.dma / togsim.memory_barrier (sec 11).
-std::shared_ptr<Instruction> make_dma(const togsim::TraceRec& t, int64_t uniq) {
+std::shared_ptr<Instruction> make_dma(const togsim::TraceRec& t, int64_t uniq, uint64_t weight_base_addr) {
   Opcode op = (t.dir == 1) ? Opcode::MOVOUT : Opcode::MOVIN;
   std::vector<size_t> tile_size(t.dims.begin(), t.dims.end());
   std::vector<int> tile_stride(t.strides.begin(), t.strides.end());
   std::vector<int64_t> tag_idx{(int64_t)t.tag_slot};
   std::vector<int64_t> tag_stride{1};
+  const size_t sram_bits = static_cast<size_t>(t.elem_bits);
+  size_t dram_bits = sram_bits;
+  uint64_t dram_addr = t.addr;
+
+  // Apply padding only when explicitly requested, and only to weight loads.
+  const char* dram_value = std::getenv("TOGSIM_WEIGHT_DRAM_BITS");
+  if (dram_value && t.dir == 0 && t.arg_id == 1) {
+    dram_bits = std::stoul(dram_value);
+    if (sram_bits < 8 || sram_bits % 8 || dram_bits < sram_bits || dram_bits % 8) {
+      throw std::invalid_argument("Weight DRAM bits must be byte-aligned and >= storage bits");
+    }
+    const uint64_t element_offset = (t.addr - weight_base_addr) / (sram_bits / 8);
+    dram_addr = weight_base_addr + element_offset * (dram_bits / 8);
+  }
+
   auto inst = std::make_shared<Instruction>(
-      op, /*compute_cycle=*/0, /*num_parents=*/0, /*dram_addr=*/t.addr,
-      tile_size, tile_stride, (size_t)t.elem_bits, tag_idx, tag_stride,
+      op, /*compute_cycle=*/0, /*num_parents=*/0, /*dram_addr=*/dram_addr,
+      tile_size, tile_stride, dram_bits, tag_idx, tag_stride,
       /*accum_tag_idx_list=*/std::vector<int64_t>{});
   inst->set_is_async(t.is_async != 0);
   inst->set_addr_name("tag" + std::to_string(uniq), uniq);
   inst->prepare_tag_key();
+
+  inst->set_sram_footprint(sram_bytes(t));
   return inst;
 }
 
@@ -92,6 +130,7 @@ struct BuildState {
 
   std::shared_ptr<TileSubGraph> sg;
   std::shared_ptr<Tile> tile;
+  std::shared_ptr<Instruction> sram_initializer;
   std::map<int64_t, BufferWriters> writers;
   std::map<std::pair<int32_t, uint64_t>,
            std::pair<int64_t, std::shared_ptr<Instruction>>> current_dma;
@@ -112,11 +151,7 @@ struct BuildState {
   std::vector<std::pair<size_t, size_t>> last_reader;   // version -> (work-item, record)
   size_t item = 0, rec = 0;               // position of the record being fed
 
-  static size_t rec_bytes(const togsim::TraceRec& t) {   // single source of the tile footprint
-    size_t numel = 1;
-    for (auto d : t.dims) numel *= (size_t)d;
-    return numel * (t.elem_bits / 8);
-  }
+  uint64_t weight_base_addr = 0;
 
   // ---- index + footprint --------------------------------------------------
   // Open the producer, then replay every work-item once to size each buffer:
@@ -126,14 +161,28 @@ struct BuildState {
              const int64_t* cyc, const int64_t* ovl, int32_t n_tiles,
              const int32_t* partition_cores, int32_t n_partition_cores) {
     using togsim::TraceRec;
+    weight_base_addr = tensor_base[1];
     if (!prod.open(so_path, shape_args, n_shape, tensor_base, n_tensors,
                    cyc, ovl, n_tiles, partition_cores, n_partition_cores))
       return false;
     for (size_t i = 0; i < prod.num_items(); i++)
       for (const TraceRec& t : prod.run_item(i)) {
         if (t.kind != TraceRec::DMA) continue;
-        const auto& bs = (t.dir == 1) ? t.read_bufs : t.write_bufs;  // store reads spad, load writes spad
-        for (int64_t b : bs) buf_bytes[b] = rec_bytes(t);
+        const auto& bs = (t.dir == 1) ? t.read_bufs : t.write_bufs;
+        for (int64_t b : bs) buf_bytes[b] = sram_bytes(t);
+      }
+    // Compute-only SRAM (e.g. C_acc) never appears in a DMA record.
+    // dims carries the physical bytes aligned with each compute write_buf.
+    for (size_t i = 0; i < prod.num_items(); i++)
+      for (const TraceRec& t : prod.run_item(i)) {
+        if (t.kind != TraceRec::COMPUTE) continue;
+        for (size_t j = 0; j < t.write_bufs.size(); j++) {
+          int64_t b = t.write_bufs[j];
+          if (buf_bytes.count(b) || t.compute_type == PRELOAD_CT) continue;
+          if (j >= t.dims.size() || t.dims[j] <= 0)
+            throw std::runtime_error("Missing compute SRAM size; recompile trace");
+          buf_bytes[b] = static_cast<size_t>(t.dims[j]);
+        }
       }
     return true;
   }
@@ -161,8 +210,8 @@ struct BuildState {
         if (!has(t.write_bufs, b)) reads.push_back(b);          // consuming reads
       for (int64_t b : t.write_bufs)
         if (!has(t.read_bufs, b) && buf_bytes.count(b))         // fresh outputs; a
-          opens.push_back(b);                                   // never-DMA'd buf has
-    }                                                           // no size -> untracked
+          opens.push_back(b);                  // virtual SA weights are not SRAM
+    }
   }
 
   // ---- version lifetimes, precomputed (allocates no Instruction) -----------
@@ -209,6 +258,7 @@ struct BuildState {
     sg.reset();
     tile.reset();
     writers.clear();
+    sram_initializer.reset();
     current_dma.clear();
     bar_for_load.clear();
     cur_tile_bufs.clear();
@@ -292,14 +342,9 @@ struct BuildState {
         open_ver[b] = true;
       }
       if (t.kind == TraceRec::DMA) {
-        // Every fine DMA that fills the buffer carries the version id, so the
-        // reloads of a reduction's K-loop share one allocation. Its footprint is
-        // derived from the tile it moves, so nothing to set here.
+        // Fine DMAs retain the existing payload-based version accounting.
         inst->set_sram_alloc(tracked(cur_alloc[b]));
       } else if (fresh) {
-        // A compute that freshly produces b opens a version like a load and must
-        // carry b's size explicitly (it was never DMA'd in). Further producing
-        // writes into an already-open version are the same physical bytes.
         inst->set_sram_alloc(tracked(cur_alloc[b]));
         inst->set_sram_footprint(buf_bytes.at(b));
       }
@@ -329,14 +374,17 @@ struct BuildState {
 
     if (t.kind == TraceRec::DMA) {
       int64_t uniq = next_tag++;                         // fresh Core tag key per dma record
-      auto inst = make_dma(t, uniq);
+      auto inst = make_dma(t, uniq, weight_base_addr);
       inst->set_tile_group(cur_tile_group);
-      tile->inc_required_sram_size(rec_bytes(t));         // SRAM footprint (ready-tile ordering)
+      tile->inc_required_sram_size(inst->sram_footprint());         // SRAM footprint (ready-tile ordering)
       note_bufs(t.read_bufs); note_bufs(t.write_bufs);   // distinct-buffer footprint for 1- vs 2-dispatch
       if (t.dir == 1) {                                  // STORE
         // store reads the result buffer(s) -> link() JOINs all their writers.
         link(inst, t.read_bufs, t.write_bufs);
       } else {                                           // LOAD
+        // Do not let a future dispatch's prefetches fill SRAM before its
+        // accumulator can be allocated; that can block both dispatches.
+        if (sram_initializer) sram_initializer->add_dep(inst, DepEvent::ISSUE);
         tile->append_instuction(inst);
         // async load: the CURRENT load for this (tag_id, tag_slot), with a fresh
         // uniq its barriers reuse. writers = the dma until its barrier overwrites it,
@@ -377,6 +425,7 @@ struct BuildState {
       link(inst, t.read_bufs, t.write_bufs);
       note_bufs(t.read_bufs); note_bufs(t.write_bufs);   // distinct-buffer footprint for 1- vs 2-dispatch
       sram_apply(t, inst);   // consuming reads free their version; fresh outputs open one
+      if (!sram_initializer && inst->get_sram_alloc() >= 0) sram_initializer = inst;
     }
   }
 

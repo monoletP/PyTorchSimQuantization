@@ -84,8 +84,8 @@ void togsim_compute(EmitCtx* ctx, uint64_t tile_id, int32_t compute_type,
                     int32_t ndim, const int64_t* dims,
                     const int64_t* read_bufs, int32_t n_read,
                     const int64_t* write_bufs, int32_t n_write) {
-  (void)ndim; (void)dims;
   togsim::TraceRec r = blank(togsim::TraceRec::COMPUTE, ctx->cur_core);
+  if (dims) r.dims.assign(dims, dims + ndim);
   r.tile_id = tile_id;
   r.compute_type = compute_type;
   r.read_bufs.reserve(n_read);

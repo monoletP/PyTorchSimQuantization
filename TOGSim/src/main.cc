@@ -29,9 +29,11 @@ std::unique_ptr<TileGraph> build_trace_tilegraph(Simulator* simulator,
   for (int c = 0; c < num_cores; c++)
     if (simulator->get_partition_id(c) == partition_id) partition_cores.push_back(c);
   if (partition_cores.empty()) partition_cores.push_back(0);
-  // First cut: stub tensor bases (real per-tensor addresses come later).
+  // Fixed experiment tensor regions. The same bases are used for both wire
+  // precisions; 64 MiB spacing keeps the current padded GEMM tensors disjoint.
+  // Larger tensors will require a size-aware address allocator.
   std::vector<uint64_t> bases(16);
-  for (size_t i = 0; i < bases.size(); ++i) bases[i] = 0x100000ull * (i + 1);
+  for (size_t i = 0; i < bases.size(); ++i) bases[i] = 0x4000000ull * (i + 1);
   // Cycle table: load the per-tile_id TSV sidecar if present, else a flat stub.
   std::vector<int64_t> cyc, ovl;
   std::ifstream ct(cycle_table_path);

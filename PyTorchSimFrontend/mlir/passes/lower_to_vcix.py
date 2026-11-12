@@ -259,6 +259,20 @@ def _transfer_write(value, dest, indices):
     vector.TransferWriteOp(None, value, dest, list(indices), perm, [False] * vec_rank)
 
 
+def _bank_view(source, lanes):
+    """Expose physical per-lane storage, so transfers cannot mask at a logical row end.
+
+    Matmul DMA distributes the second axis over lanes; the first axis is contiguous
+    within each lane. The logical MxN shape is not the shape of a lane's memory.
+    """
+    from mlir.dialects import memref
+    mt = ir.MemRefType(source.type)
+    rows, columns = mt.shape
+    depth = max(rows * _ceil_div(columns, lanes), 2)
+    ty = ir.MemRefType.get([depth], mt.element_type, memory_space=mt.memory_space)
+    return memref.ReinterpretCastOp(ty, source, [], [], [], [0], [depth], [1]).result
+
+
 def _dma_wait(tag, idx, num_elements):
     # togsim-level counterpart of the async-DMA barrier (paired with togsim.transfer),
     # instead of memref.dma_wait -- no memref.* DMA ops remain in the pipeline.
@@ -356,6 +370,7 @@ def _lower_matmul(op, SS, vlen):
     A, B, C = op.operands[0], op.operands[1], op.operands[2]
     mtA, mtB = ir.MemRefType(A.type), ir.MemRefType(B.type)
     elt = mtA.element_type
+    acc_elt = ir.MemRefType(C.type).element_type
     M, K, N = mtA.shape[0], mtA.shape[1], mtB.shape[1]
     has_prologue = op.name == "torchsim.matmul"
     # Mirror the C++ guard: a dimension > SS must be an exact multiple, else the
@@ -380,6 +395,9 @@ def _lower_matmul(op, SS, vlen):
     vectorType = ir.VectorType.get([nr_element], elt)
     nr_m = max(min(M, nr_element), 2)
     vectorMType = ir.VectorType.get([nr_m], elt)
+    # Keep the same number of rows per push/pop. Widening f16 -> f32 doubles
+    # the pop's LMUL rather than changing the SA stream's row count.
+    vectorAccType = ir.VectorType.get([nr_m], acc_elt)
     spad_map, spadX, spadY = _spad_maps()
 
     idxMap = [0, 1, 2]
@@ -458,12 +476,14 @@ def _lower_matmul(op, SS, vlen):
     ip = (ir.InsertionPoint.at_block_terminator(tile_kw.regions[0].blocks[0])
           if is_conv2d else ir.InsertionPoint(op))
     with ip:
+        bankA, bankB, bankC = (_bank_view(v, SS) for v in (A, B, C))
         c0 = _const_index(0)
         rvl = arith.ConstantOp(i64, a64(nr_element)).result
         K_val, N_val, M_val = _const_index(K), _const_index(N), _const_index(M)
         push_val = _const_index(push_length)
         num1 = _const_index(1)
         zero_pad = arith.ConstantOp(elt, ir.FloatAttr.get(elt, 0.0)).result
+        acc_pad = arith.ConstantOp(acc_elt, ir.FloatAttr.get(acc_elt, 0.0)).result
 
     # --- inner N / K loops ---
     from mlir.dialects import affine
@@ -540,13 +560,13 @@ def _lower_matmul(op, SS, vlen):
                 wy = _apply(spadY, [sp, N_val])
                 if has_prologue:
                     raw = _transfer_read(
-                        weight_vector_type, B, [wx, wy], weight_zero
+                        weight_vector_type, bankB, [sp], weight_zero
                     )
                     wv = _inline_weight_prologue(op, raw)
                     if wv.type != vectorType:
                         raise ValueError("Weight prologue result type mismatch")
                 else:
-                    wv = _transfer_read(vectorType, B, [wx, wy], zero_pad)
+                    wv = _transfer_read(vectorType, bankB, [sp], zero_pad)
             else:
                 wv = zero_vector
             _vcix("vcix.iv", [wv, rvl], [],
@@ -619,7 +639,7 @@ def _lower_matmul(op, SS, vlen):
             sp = _apply(spad_map, [k_idx, m_idx, _const_index(i), M_val, push_val])
             x = _apply(spadX, [sp, K_val])
             y = _apply(spadY, [sp, K_val])
-            iv = _transfer_read(vectorMType, A, [x, y], zero_pad)
+            iv = _transfer_read(vectorMType, bankA, [sp], zero_pad)
             _vcix("vcix.iv", [iv, rvl], [],
                   {"opcode": a64(0), "imm": a64(0), "rd": a64(0)})
 
@@ -631,16 +651,16 @@ def _lower_matmul(op, SS, vlen):
         # --- pop loop (M x N) ---
         for i in range(0, M_LOOP, nr_element):
             sp = _apply(spad_map, [n_idx, m_idx, _const_index(i), M_val, push_val])
-            vpop = _vcix("vcix.v.i", [rvl], [vectorMType],
+            vpop = _vcix("vcix.v.i", [rvl], [vectorAccType],
                          {"opcode": a64(2), "imm": a64(0), "rs2": a64(0)}).results[0]
             x = _apply(spadX, [sp, N_val])
             y = _apply(spadY, [sp, N_val])
-            prev = _transfer_read(vectorMType, C, [x, y], zero_pad)
+            prev = _transfer_read(vectorAccType, bankC, [sp], acc_pad)
             if ir.IntegerType.isinstance(elt):
                 out = arith.AddIOp(prev, vpop).result
             else:
                 out = arith.AddFOp(prev, vpop).result
-            _transfer_write(out, C, [x, y])
+            _transfer_write(out, bankC, [sp])
 
     op.erase()
     return True

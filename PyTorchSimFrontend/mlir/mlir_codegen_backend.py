@@ -1509,7 +1509,8 @@ class MLIRKernel(mlir_common.BaseMLIRKernel):
             # Add definition to header
             self.header.writeline(f"{c_type} {new_name}[{tile_size // self.vector_lane}] __attribute__ ((section(\".spad\")));")
             self.gem5_header.writeline(f"{c_type} {new_name}[{tile_size}] __attribute__((aligned(64)));")
-            self.global_vars.writeline(f"memref.global @{new_name} : {tile_shape}")
+            storage_bytes = tile_size * mlir_common.get_dtype_nbytes(dtype)
+            self.global_vars.writeline(f"memref.global @{new_name} : {tile_shape} {{togsim.sram_bytes = {storage_bytes} : i64}}")
             self.global_vars_dict[dram_name][str(raw_index)] = new_name
         else:
             new_name = self.global_vars_dict[dram_name][str(raw_index)]

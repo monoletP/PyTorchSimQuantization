@@ -1,4 +1,5 @@
 import json
+import copy
 from pathlib import Path
 from torch import empty_strided, float8_e4m3fn
 from torch._inductor.virtualized import V
@@ -26,16 +27,18 @@ GEMM_TEMPLATE = r"""
 func.func @{{ KERNEL_NAME }}{{kernel.def_kernel(inputs=[X, WEIGHT_INPUT, Bias], outputs=[Y], names_str="X, W, Bias, Y", input_reorder=input_reorder)}} {
   {{ kernel.def_sram_buffer("X", X_tile_desc, indent_size=2) }}
   {{ kernel.def_sram_buffer("W", W_tile_desc, indent_size=2) }}
+  {% if WIDEN_ACC %}{{ kernel.def_sram_buffer("C_acc", C_acc_desc, indent_size=2) }}{% endif %}
   {{ kernel.def_sram_buffer("Y", Y_tile_desc, indent_size=2) }}
   {% if not Bias %}
-  %v0 = arith.constant dense<0.0> : vector<{{ kernel.get_spad_size_per_lane(TILE_M, TILE_N) }}x{{DATA_STYPE}}>{% endif %}
+  %v0 = arith.constant dense<0.0> : vector<{{ kernel.get_spad_size_per_lane(TILE_M, TILE_N) }}x{{ACC_STYPE}}>{% endif %}
   {{ kernel.def_local_vars(indent_size=2) }}
   affine.for %index0 = 0 to {{ M }} step {{ TILE_M }} {
     affine.for %index1 = 0 to {{ N }} step {{ TILE_N }} {
       {%- if Bias %}
-      {{ kernel.def_dma_op("MVIN", "Bias", Bias_idx, Bias_tile_desc, subtile_size=[SUB_TILE_M, SUB_TILE_N], indent_size=6) }}
+      {{ kernel.def_dma_op("MVIN", "Bias", Bias_idx, Bias_tile_desc, subtile_size=[SUB_TILE_M, SUB_TILE_N], async_type=False if WIDEN_ACC else None, indent_size=6) }}
+      {{ ACC_INIT }}
       {%- else %}
-      affine.vector_store %v0, %Y_buffer[0, 0] : {{ Y_tile_desc.get_mlir_shape(DATA_STYPE) }}, vector<{{ kernel.get_spad_size_per_lane(TILE_M, TILE_N) }}x{{DATA_STYPE}}>
+      affine.vector_store %v0, %{{C_acc_desc.name}}[0, 0] : {{ C_acc_desc.get_mlir_shape(ACC_STYPE) }}, vector<{{ kernel.get_spad_size_per_lane(TILE_M, TILE_N) }}x{{ACC_STYPE}}>
       {%- endif %}
       affine.for %index2 = 0 to {{ K }} step {{ TILE_K }} {
         {% if prologue_nodes -%}
@@ -46,22 +49,23 @@ func.func @{{ KERNEL_NAME }}{{kernel.def_kernel(inputs=[X, WEIGHT_INPUT, Bias], 
         {{ kernel.def_dma_op("MVIN", "W", W_idx, W_tile_desc, subtile_size=[SUB_TILE_K, SUB_TILE_N], indent_size=8) }}
         {%- endif %}
         {% if kernel.weight_prologue_node is not none %}
-        "torchsim.matmul"(%X_buffer, %W_buffer, %Y_buffer) ({
+        "torchsim.matmul"(%X_buffer, %W_buffer, %{{C_acc_desc.name}}) ({
           {{ kernel.codegen_weight_prologue(
               kernel.weight_prologue_node, WEIGHT_INPUT, WEIGHT_VEC_SIZE
           ) }}
         }) : (
           {{ X_tile_desc.get_mlir_shape(DATA_STYPE) }},
           {{ W_tile_desc.get_mlir_shape(WEIGHT_STYPE) }},
-          {{ Y_tile_desc.get_mlir_shape(DATA_STYPE) }}
+          {{ C_acc_desc.get_mlir_shape(ACC_STYPE) }}
         ) -> ()
         {% else %}
         linalg.matmul ins(%X_buffer, %W_buffer :
             {{ X_tile_desc.get_mlir_shape(DATA_STYPE) }},
             {{ W_tile_desc.get_mlir_shape(DATA_STYPE) }})
-          outs(%Y_buffer : {{ Y_tile_desc.get_mlir_shape(DATA_STYPE) }})
+          outs(%{{C_acc_desc.name}} : {{ C_acc_desc.get_mlir_shape(ACC_STYPE) }})
         {% endif %}
       } { accumulation_loop=true, subtile_loop="k" }
+      {{ ACC_STORE }}
       {{kernel.store_output(indent_size=6)}}
     } { outer_loop=true, subtile_loop="n"  }
   } { outer_loop=true, subtile_loop="m" }
@@ -90,25 +94,28 @@ GEMM_REDUCTION_TEMPLATE = r"""
 func.func @{{ KERNEL_NAME }}{{kernel.def_kernel(inputs=[X, W, Bias], outputs=[Y], names_str="X, W, Bias, Y", input_reorder=input_reorder)}} {
   {{ kernel.def_sram_buffer("X", X_tile_desc, indent_size=2) }}
   {{ kernel.def_sram_buffer("W", W_tile_desc, indent_size=2) }}
+  {% if WIDEN_ACC %}{{ kernel.def_sram_buffer("C_acc", C_acc_desc, indent_size=2) }}{% endif %}
   {{ kernel.def_sram_buffer("Y", Y_tile_desc, indent_size=2) }}
   {% if not Bias %}
-  %v0 = arith.constant dense<0.0> : vector<{{ kernel.get_spad_size_per_lane(TILE_M, TILE_N) }}x{{DATA_STYPE}}>
+  %v0 = arith.constant dense<0.0> : vector<{{ kernel.get_spad_size_per_lane(TILE_M, TILE_N) }}x{{ACC_STYPE}}>
   {% endif %}
   {{ kernel.def_local_vars(indent_size=2) }}
   affine.for %index1 = 0 to {{ N }} step {{ TILE_N }} {
     affine.for %index0 = 0 to {{ M }} step {{ TILE_M }} {
-      %Y_bufferT = memref.reinterpret_cast %Y_buffer to offset: [0], sizes: [{{ TILE_M }}, {{ TILE_N }}], strides: [{{ TILE_N }}, 1] : {{ Y_tile_desc.get_mlir_shape(DATA_STYPE) }} to memref<{{ TILE_M }}x{{ TILE_N }}x{{DATA_STYPE}}, 1>
+      %{{C_acc_desc.name}}T = memref.reinterpret_cast %{{C_acc_desc.name}} to offset: [0], sizes: [{{ TILE_M }}, {{ TILE_N }}], strides: [{{ TILE_N }}, 1] : {{ C_acc_desc.get_mlir_shape(ACC_STYPE) }} to memref<{{ TILE_M }}x{{ TILE_N }}x{{ACC_STYPE}}, 1>
       {%- if Bias %}
-      {{ kernel.def_dma_op("MVIN", "Bias", Bias_idx, Bias_tile_desc, subtile_size=[SUB_TILE_M, SUB_TILE_N], indent_size=6) }}
+      {{ kernel.def_dma_op("MVIN", "Bias", Bias_idx, Bias_tile_desc, subtile_size=[SUB_TILE_M, SUB_TILE_N], async_type=False if WIDEN_ACC else None, indent_size=6) }}
+      {{ ACC_INIT }}
       {%- else %}
-      affine.vector_store %v0, %Y_buffer[0, 0] : memref<{{ TILE_N }}x{{ TILE_M }}x{{DATA_STYPE}}, 1>, vector<{{ kernel.get_spad_size_per_lane(TILE_M, TILE_N) }}x{{DATA_STYPE}}>
+      affine.vector_store %v0, %{{C_acc_desc.name}}[0, 0] : {{ C_acc_desc.get_mlir_shape(ACC_STYPE) }}, vector<{{ kernel.get_spad_size_per_lane(TILE_M, TILE_N) }}x{{ACC_STYPE}}>
       {%- endif %}
       affine.for %index2 = 0 to {{ K }} step {{ TILE_K }} {
         {{ kernel.def_dma_op("MVIN", "X", X_idx, X_tile_desc, subtile_size=[SUB_TILE_M, SUB_TILE_K], indent_size=8) }}
         {{ kernel.def_dma_op("MVIN", "W", W_idx, W_tile_desc, subtile_size=[SUB_TILE_K, SUB_TILE_N], indent_size=8) }}
         linalg.matmul ins(%X_buffer, %W_buffer : {{ X_tile_desc.get_mlir_shape(DATA_STYPE) }}, {{ W_tile_desc.get_mlir_shape(WEIGHT_STYPE) }})
-                outs(%Y_bufferT : memref<{{TILE_M}}x{{TILE_N}}x{{DATA_STYPE}}, 1>)
+                outs(%{{C_acc_desc.name}}T : memref<{{TILE_M}}x{{TILE_N}}x{{ACC_STYPE}}, 1>)
       } { accumulation_loop=true, subtile_loop="k" }
+      {{ ACC_STORE }}
       {{kernel.store_output(indent_size=6)}}
     } { outer_loop=true, subtile_loop="m" }
     {{kernel.reduction_output(indent_size=4)}}
@@ -207,9 +214,7 @@ class MLIRGemmTemplate(MLIRTemplate):
 
         # Extract Bias info
         Bias = None if len(self.input_nodes) == 2 else self.input_nodes[2]
-        Bias_tile_desc = mlir_common.MLIRMultiDimTile(Y_tile_size, kernel.vector_lane, vlane_split_axis, vlane_stride)
-        Bias_tile_desc.set_tile_size_stride(Y_tile_size, Y_tile_stride)
-        Bias_tile_desc.set_name("Y_buffer")
+        Bias_tile_desc = copy.deepcopy(Y_tile_desc)
         if Bias is not None:
           Bias_stride = Bias.get_layout().stride
           Bias_tile_desc.offset = Bias.get_layout().offset
@@ -221,6 +226,10 @@ class MLIRGemmTemplate(MLIRTemplate):
           Bias_idx = None
 
         data_stype = mlir_common.DTYPE_TO_MLIR[X.get_dtype()]
+        widen_acc = data_stype == "f16"
+        acc_stype = "f32" if widen_acc else data_stype
+        acc_desc = copy.deepcopy(Y_tile_desc)
+        acc_desc.set_name("C_acc_buffer" if widen_acc else "Y_buffer")
 
         if prologue_nodes:
             prologue_output_name = list(prologue_nodes[0].read_writes.writes)[0].name
@@ -284,6 +293,11 @@ class MLIRGemmTemplate(MLIRTemplate):
             SUB_TILE_N=SUB_TILE_N,
             SUB_TILE_K=SUB_TILE_K,
             DATA_STYPE=data_stype,
+            WIDEN_ACC=widen_acc,
+            ACC_STYPE=acc_stype,
+            C_acc_desc=acc_desc,
+            ACC_INIT=self.accumulator_cast(Y_tile_desc, acc_desc, data_stype, acc_stype) if widen_acc and Bias is not None else "",
+            ACC_STORE=self.accumulator_cast(acc_desc, Y_tile_desc, acc_stype, data_stype) if widen_acc else "",
             X = X, W = W, Y = Y,
             Bias = Bias,
             X_idx = X_idx,
@@ -306,6 +320,23 @@ class MLIRGemmTemplate(MLIRTemplate):
         code = self._template_from_string(template).render(**kernel.render_options)
         kernel.add_loop_info([kernel.render_options["M"], kernel.render_options["N"], kernel.render_options["K"]], [kernel.render_options["TILE_M"], kernel.render_options["TILE_N"], kernel.render_options["TILE_K"]])
         return code
+
+    @staticmethod
+    def accumulator_cast(source, dest, source_type, dest_type):
+        """Convert a whole tile through each lane's physical bank, including padded rows."""
+        depth = max(source.get_numel_per_lane(), 2)
+        width = min(depth, extension_config.vpu_vector_length_bits // 32)
+        prefix = "acc_init" if dest_type == "f32" else "acc_output"
+        operation = "extf" if dest_type == "f32" else "truncf"
+        return f"""
+      %{prefix}_src = memref.reinterpret_cast %{source.get_name()} to offset: [0], sizes: [{depth}], strides: [1] : {source.get_mlir_shape(source_type)} to memref<{depth}x{source_type}, 1>
+      %{prefix}_dst = memref.reinterpret_cast %{dest.get_name()} to offset: [0], sizes: [{depth}], strides: [1] : {dest.get_mlir_shape(dest_type)} to memref<{depth}x{dest_type}, 1>
+      %{prefix}_pad = arith.constant 0.0 : {source_type}
+      affine.for %{prefix}_i = 0 to {depth} step {width} {{
+        %{prefix}_v = vector.transfer_read %{prefix}_src[%{prefix}_i], %{prefix}_pad : memref<{depth}x{source_type}, 1>, vector<{width}x{source_type}>
+        %{prefix}_cast = arith.{operation} %{prefix}_v : vector<{width}x{source_type}> to vector<{width}x{dest_type}>
+        vector.transfer_write %{prefix}_cast, %{prefix}_dst[%{prefix}_i] : vector<{width}x{dest_type}>, memref<{depth}x{dest_type}, 1>
+      }}"""
 
     def get_tile_candidates(self,
                kernel: MLIRTemplateKernel,
@@ -390,6 +421,7 @@ class MLIRGemmTemplate(MLIRTemplate):
                 precision_bytes=precision_bytes,
                 weight_precision_bytes=weight_precision_bytes,
                 inline_weight_prologue=inline_weight_prologue,
+                accumulator_precision_bytes=4 if precision_bytes == 2 else 0,
             )
 
         # Edge case

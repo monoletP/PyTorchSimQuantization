@@ -267,11 +267,12 @@ class MLIRTemplateKernel(MLIRKernel, BaseMLIRHardwareInfo):
         return inner_I, inner_J, inner_K
 
     def gemm_combination_mapping(self, M, N, K, n_extra_node=0, n_prologue_node=0, n_prologue_extra_read=0, pad_k=True, min_tile=False, is_conv=False, precision_bytes=4,
-                                 weight_precision_bytes=None, inline_weight_prologue=False):
+                                 weight_precision_bytes=None, inline_weight_prologue=False, accumulator_precision_bytes=0):
         if weight_precision_bytes is None:
             weight_precision_bytes = precision_bytes
 
         n_sram_prologue = n_prologue_node - int(inline_weight_prologue)
+        accumulator_bytes = accumulator_precision_bytes
 
         tile_candidates = []
         spad_size_per_lane = self.spad_info["spad_size"]
@@ -300,11 +301,11 @@ class MLIRTemplateKernel(MLIRKernel, BaseMLIRHardwareInfo):
                 tile_M = i * self.vector_lane if M > self.vector_lane else M_padded
                 for j in tile_N_range:
                     tile_N = j * self.vector_lane if N > self.vector_lane else N_padded
-                    used_spad_size = tile_M * tile_K * (1 + n_sram_prologue) * precision_bytes + tile_K * tile_N * (1 + n_prologue_extra_read) * weight_precision_bytes + tile_M * tile_N * (1 + n_extra_node) * precision_bytes
+                    used_spad_size = tile_M * tile_K * (1 + n_sram_prologue) * precision_bytes + tile_K * tile_N * (1 + n_prologue_extra_read) * weight_precision_bytes + tile_M * tile_N * ((1 + n_extra_node) * precision_bytes + accumulator_bytes)
                     weight_size_per_lane = self.get_spad_size_per_lane(tile_K, tile_N) * (1 + n_prologue_extra_read)
                     input_size_per_lane = self.get_spad_size_per_lane(tile_M * (1 + n_sram_prologue), tile_K)
                     output_size_per_lane = self.get_spad_size_per_lane(tile_M * (1 + n_extra_node), tile_N)
-                    used_spad_size_per_lane = (input_size_per_lane + output_size_per_lane) * precision_bytes + weight_size_per_lane * weight_precision_bytes
+                    used_spad_size_per_lane = (input_size_per_lane + output_size_per_lane) * precision_bytes + weight_size_per_lane * weight_precision_bytes + self.get_spad_size_per_lane(tile_M, tile_N) * accumulator_bytes
                     check_spad_size = (used_spad_size < max_spad_size and used_spad_size_per_lane < max_spad_per_lane)
                     if check_spad_size:
                         dir_path = f"{extension_config.CONFIG_TORCHSIM_DIR}/validation/gemm_candidates"
@@ -326,11 +327,11 @@ class MLIRTemplateKernel(MLIRKernel, BaseMLIRHardwareInfo):
                 tile_M = i * self.vector_lane if M > self.vector_lane else M_padded
                 for j in tile_N_range:
                     tile_N = j * self.vector_lane if N > self.vector_lane else N_padded
-                    used_spad_size = tile_M * tile_K * (1 + n_sram_prologue) * precision_bytes + tile_K * tile_N * (1 + n_prologue_extra_read) * weight_precision_bytes + tile_M * tile_N * (1 + n_extra_node) * precision_bytes
+                    used_spad_size = tile_M * tile_K * (1 + n_sram_prologue) * precision_bytes + tile_K * tile_N * (1 + n_prologue_extra_read) * weight_precision_bytes + tile_M * tile_N * ((1 + n_extra_node) * precision_bytes + accumulator_bytes)
                     weight_size_per_lane = self.get_spad_size_per_lane(tile_K, tile_N) * (1 + n_prologue_extra_read)
                     input_size_per_lane = self.get_spad_size_per_lane(tile_M * (1 + n_sram_prologue), tile_K)
                     output_size_per_lane = self.get_spad_size_per_lane(tile_M * (1 + n_extra_node), tile_N)
-                    used_spad_size_per_lane = (input_size_per_lane + output_size_per_lane) * precision_bytes + weight_size_per_lane * weight_precision_bytes
+                    used_spad_size_per_lane = (input_size_per_lane + output_size_per_lane) * precision_bytes + weight_size_per_lane * weight_precision_bytes + self.get_spad_size_per_lane(tile_M, tile_N) * accumulator_bytes
                     n_tile = math.ceil(M / max(tile_M, 128)) * math.ceil(N / max(tile_N, 128))
                     check_spad_size = (used_spad_size < max_spad_size and used_spad_size_per_lane < max_spad_per_lane)
                     if check_spad_size and max_used_spad_size < used_spad_size and maximize_i_j <= tile_M * tile_N and n_tile >= minimum_n_tile and max(tile_N, 128) // max(tile_M, 128) < 10:

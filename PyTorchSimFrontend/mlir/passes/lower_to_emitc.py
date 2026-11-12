@@ -433,13 +433,14 @@ def _rewrite_togsim_ops(ctx, kernel, ctx_val):
                 loc=ir.Location.unknown(ctx), ip=ipo)
             victims.append(op)
         elif name == ts.COMPUTE:
-            # skeleton compute carries no dims (cost is keyed by tile_id) -> 0/null.
+            # Reuse the optional dims payload for physical output-buffer bytes.
             _rb = attr_i64_array(op, ts.ATTR_READ_BUFS)
             _wb = attr_i64_array(op, ts.ATTR_WRITE_BUFS)
+            _sizes = attr_i64_array(op, "write_bytes")
             _call(ctx, ctx_val, op, ts.EMITC_CALLEE[ts.COMPUTE],
                   [i64(attr_int(op, ts.ATTR_TILE_ID)),
                    i32(attr_int(op, ts.ATTR_COMPUTE_TYPE)),
-                   i32(0), _opaque(ctx, "nullptr"),
+                   i32(len(_sizes)), _arr(ctx, _sizes),
                    _arr(ctx, _rb), i32(len(_rb)), _arr(ctx, _wb), i32(len(_wb))])
             victims.append(op)
     for op in victims:

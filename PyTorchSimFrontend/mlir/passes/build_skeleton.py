@@ -216,7 +216,7 @@ def _strip_accum_terms(ctx, tag_index, anchor_op):
     return new_apply.results[0]
 
 
-def _emit_compute(ctx, compute_node, tile_id, read_bufs, write_bufs):
+def _emit_compute(ctx, compute_node, tile_id, read_bufs, write_bufs, write_bytes):
     front = compute_node.operations[0]
     attrs = {
         ts.ATTR_TILE_ID: i64(tile_id),
@@ -228,6 +228,7 @@ def _emit_compute(ctx, compute_node, tile_id, read_bufs, write_bufs):
         # dependency DAG by last-writer per buffer.
         ts.ATTR_READ_BUFS: i64_array(read_bufs),
         ts.ATTR_WRITE_BUFS: i64_array(write_bufs),
+        "write_bytes": i64_array(write_bytes),
     }
     ir.Operation.create(
         ts.COMPUTE,
@@ -407,7 +408,7 @@ class _TagIds:
         return self._ids[key], self._buf[key]
 
 
-def _emit_computes(ctx, builder, bufs):
+def _emit_computes(ctx, builder, bufs, sizes):
     """Step 1: each compute node -> one togsim.compute carrying its tile_id and
     the ids of the SRAM buffers it reads/writes. Returns the count."""
     from . import dep_analysis as dep  # lazy: dep_analysis imports build_skeleton
@@ -416,9 +417,10 @@ def _emit_computes(ctx, builder, bufs):
         if not cn.operations:
             continue
         reads, writes = dep.compute_buffers(cn)
+        outputs = sorted((bufs.of(b), sizes.get(b, 0)) for b in writes)
         _emit_compute(ctx, cn, tile_id,
                       sorted(bufs.of(b) for b in reads),
-                      sorted(bufs.of(b) for b in writes))
+                      [b for b, _ in outputs], [size for _, size in outputs])
         n += 1
     return n
 
@@ -537,7 +539,11 @@ def build_skeleton(module):
     dma_by_op = _collect_dma_nodes(builder)
     bufs = _BufferIds()
 
-    n_compute = _emit_computes(ctx, builder, bufs)
+    sizes = {ir.StringAttr(op.attributes["sym_name"]).value:
+             ir.IntegerAttr(op.attributes["togsim.sram_bytes"]).value
+             for op in module.body.operations if op.operation.name == "memref.global"
+             and "togsim.sram_bytes" in op.attributes}
+    n_compute = _emit_computes(ctx, builder, bufs, sizes)
     originals, n_dma, n_wait = _emit_dmas_and_waits(ctx, block, builder, dma_by_op, bufs)
 
     # erase the now-replaced originals (result-less -> safe), then strip the
